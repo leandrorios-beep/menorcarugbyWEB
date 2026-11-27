@@ -721,6 +721,7 @@ async function facturaFallida(event, stripe, supabase) {
             .neq('estado', 'baja');
         if (error) throw new Error(`inscripciones: ${error.message}`);
         console.warn(`Factura suelta ${factura.id} RECHAZADA para ${ids.length} inscripción(es).`);
+        await avisarDelCobroFallido(factura, ids, fallo, event);
         return true;
     }
 
@@ -745,7 +746,68 @@ async function facturaFallida(event, stripe, supabase) {
     if (error) throw new Error(`inscripciones: ${error.message}`);
 
     console.warn(`Cuota IMPAGA: factura ${factura.id}, ${ids.length} inscripción(es)`);
+    await avisarDelCobroFallido(factura, ids, fallo, event);
     return true;
+}
+
+/**
+ * Le pasa el rechazo a la app, que lo apunta, le escribe a la familia y avisa
+ * al club (comision.directiva@).
+ *
+ * POR QUE EXISTE
+ *
+ * Hasta noviembre de 2026 un cobro rechazado se anotaba en la base y nada mas:
+ * el club se enteraba solo si alguien entraba a mirar Cobros, y la familia solo
+ * si alguien del club se acordaba de escribirle.
+ * Por este webhook pasan TODOS los rechazos (el mensual de Stripe, el del
+ * primer cobro al aprobar, el de «Reintentar»), asi que es el unico sitio desde
+ * el que hace falta avisar.
+ *
+ * Los correos NO se arman aqui: la plantilla, la traduccion de los motivos del
+ * banco y el registro de Enviados viven en la app. Aqui solo se le pasa lo que
+ * unicamente sabe Stripe: cuanto era, que intento es y cuando lo reintenta.
+ *
+ * NUNCA LANZA. Este webhook le debe un 200 a Stripe pase lo que pase; si el
+ * aviso falla se registra y se sigue. La app ademas no repite un aviso que ya
+ * salio, asi que un reenvio del mismo evento no manda dos correos.
+ */
+async function avisarDelCobroFallido(factura, ids, fallo, event) {
+    try {
+        const clave = process.env.SUPABASE_SERVICE_ROLE_KEY;
+        if (!clave) return;
+        const crypto = require('crypto');
+        const token = crypto.createHmac('sha256', clave).update('aviso-cobro-fallido').digest('hex');
+        const base = process.env.APP_URL || 'https://app.menorcarugbyclub.com';
+        const centimos = factura.amount_remaining || factura.amount_due || 0;
+
+        const r = await fetch(`${base}/api/inscripciones/aviso-cobro-fallido`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-cobro-token': token },
+            body: JSON.stringify({
+                inscripciones: ids,
+                factura_id: factura.id,
+                importe: centimos ? Math.round(centimos) / 100 : null,
+                codigo: (fallo && fallo.codigo) || null,
+                intento: typeof factura.attempt_count === 'number' ? factura.attempt_count : null,
+                proximo_intento: factura.next_payment_attempt
+                    ? new Date(factura.next_payment_attempt * 1000).toISOString()
+                    : null,
+                fecha: event && event.created ? new Date(event.created * 1000).toISOString() : null,
+            }),
+            // La app tarda unos segundos: consulta a Stripe y manda dos correos.
+            // Se la espera, igual que en avisarALaAppDeLaTarjeta, pero con tope:
+            // este webhook tiene 15 s (vercel.json) y le debe la respuesta a
+            // Stripe. Si la app no contesta a tiempo se sigue; lo normal es que
+            // ella termine igual, y si no, el rechazo queda en la base y en la
+            // pantalla de Cobros como siempre.
+            signal: AbortSignal.timeout(9000),
+        });
+        const txt = await r.text();
+        if (!r.ok) throw new Error(`la app respondio ${r.status}: ${txt.slice(0, 200)}`);
+        console.log(`Aviso del cobro fallido ${factura.id}: ${txt.slice(0, 200)}`);
+    } catch (e) {
+        console.error('No se pudo confirmar el aviso del cobro fallido:', e && e.message);
+    }
 }
 
 async function suscripcionCancelada(event, stripe, supabase) {
