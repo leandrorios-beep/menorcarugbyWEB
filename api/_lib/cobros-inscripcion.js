@@ -770,8 +770,12 @@ async function facturaFallida(event, stripe, supabase) {
  * NUNCA LANZA. Este webhook le debe un 200 a Stripe pase lo que pase; si el
  * aviso falla se registra y se sigue. La app ademas no repite un aviso que ya
  * salio, asi que un reenvio del mismo evento no manda dos correos.
+ *
+ * `socios` es para cuando lo rechazado es la cuota de un SOCIO (lo llama
+ * stripe-webhook.js, que es quien los reconoce por el correo). Ahi `ids` va
+ * vacio, la app solo avisa al club y al socio no se le escribe.
  */
-async function avisarDelCobroFallido(factura, ids, fallo, event) {
+async function avisarDelCobroFallido(factura, ids, fallo, event, socios) {
     try {
         const clave = process.env.SUPABASE_SERVICE_ROLE_KEY;
         if (!clave) return;
@@ -784,7 +788,8 @@ async function avisarDelCobroFallido(factura, ids, fallo, event) {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'x-cobro-token': token },
             body: JSON.stringify({
-                inscripciones: ids,
+                inscripciones: ids || [],
+                socios: socios || [],
                 factura_id: factura.id,
                 importe: centimos ? Math.round(centimos) / 100 : null,
                 codigo: (fallo && fallo.codigo) || null,
@@ -1205,4 +1210,4 @@ function fila({ factura, suscripcion, inscripcion, jugador, nombre, pagada, tipo
     };
 }
 
-module.exports = { manejar, MESES_DE_CUOTA };
+module.exports = { manejar, MESES_DE_CUOTA, motivoDelFallo, avisarDelCobroFallido };

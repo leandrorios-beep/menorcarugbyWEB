@@ -200,10 +200,36 @@ module.exports = async function handler(req, res) {
         }
 
         // Solo degrada a impago a quien estaba en completado
-        const ids = (await findSocioIds(customerEmail))
+        const encontrados = await findSocioIds(customerEmail);
+        const ids = encontrados
             .filter(r => r.estado_pago === 'completado')
             .map(r => r.id);
+
+        // El aviso al club (comision.directiva@) sale en CADA intento rechazado,
+        // tambien en el segundo y el tercero, cuando el socio ya esta en impago
+        // y no queda nada que degradar. Por eso se decide aparte de `ids`. A los
+        // cancelados y a los que nunca llegaron a pagar no: de ellos no se
+        // esperaba ningun cobro.
+        //
+        // El correo lo arma y lo manda la app, igual que el de las cuotas de
+        // jugador; aqui solo se le pasa quien es y lo que sabe Stripe. Nunca
+        // lanza: si falla se registra y este webhook contesta lo mismo de siempre.
+        const aAvisar = encontrados
+            .filter(r => r.estado_pago === 'completado' || r.estado_pago === 'impago')
+            .map(r => r.id);
+        const avisarAlClub = async () => {
+            if (!aAvisar.length) return;
+            try {
+                const cobros = require('./_lib/cobros-inscripcion');
+                const fallo = await cobros.motivoDelFallo(stripe, invoice);
+                await cobros.avisarDelCobroFallido(invoice, [], fallo, event, aAvisar);
+            } catch (e) {
+                console.error('No se pudo avisar del rechazo de la cuota de socio:', e && e.message);
+            }
+        };
+
         if (!ids.length) {
+            await avisarAlClub();
             return res.status(200).json({ received: true, updated: 0 });
         }
 
@@ -218,6 +244,7 @@ module.exports = async function handler(req, res) {
             return res.status(500).json({ error: 'Database update failed' });
         }
 
+        await avisarAlClub();
         console.log(`Payment FAILED for ${customerEmail}. Marked ${data?.length || 0} socio(s) as impago`);
         return res.status(200).json({ received: true, updated: data?.length || 0 });
     }
